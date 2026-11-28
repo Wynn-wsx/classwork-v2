@@ -423,7 +423,7 @@ table.data.my-list{min-width:0}
 const SUPABASE_URL = 'https://rdwbtyecityxopofjokj.supabase.co';
 const SUPABASE_ANON_KEY = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InJkd2J0eWVjaXR5eG9wb2Zqb2tqIiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTI4NDg0MzgsImV4cCI6MjEwODQyNDQzOH0.s8zcarl9bhJn1_yOtchGr1gWYCBhtM8-puiGmChFk0s';
 const EMAIL_DOMAIN = '@banji.local';
-const APP_VERSION = '2.1.6';
+const APP_VERSION = '2.1.7';
 
 /* 正式版 V2.0.0：默认连接上述 Supabase 项目；本地调试时可在页面加载前注入
    window.__SB_OVERRIDE__ = { url, key } 临时指向其他项目 */
@@ -3540,7 +3540,7 @@ function groupRankBody(scope,key){
   const sel=_grSel[scope][key]||'all';
   if(!gs.length) return '<div class="empty">暂无数据</div>';
   if(sel==='all'){
-    return '<table class="data"><thead><tr><th>小组</th><th>#</th><th>姓名</th><th>周期积分</th><th>全班排名</th></tr></thead><tbody>'+
+    return '<table class="data data-compact"><thead><tr><th>小组</th><th>#</th><th>姓名</th><th>周期积分</th><th>全班排名</th></tr></thead><tbody>'+
       gs.map(g=>{
         const arr=by[g]||[];
         const gt=arr.reduce((s,x)=>s+x.p,0);
@@ -3551,7 +3551,7 @@ function groupRankBody(scope,key){
   const arr=by[sel]||[];
   const gt=arr.reduce((s,x)=>s+x.p,0);
   return `<div class="dim small" style="margin:6px 0 8px">第${esc(sel)}组 · 合计 <b>${gt}</b> 分 · ${arr.length} 人</div>
-    <table class="data"><thead><tr><th>#</th><th>姓名</th><th>周期积分</th><th>全班排名</th></tr></thead><tbody>`+
+    <table class="data data-compact"><thead><tr><th>#</th><th>姓名</th><th>周期积分</th><th>全班排名</th></tr></thead><tbody>`+
     (arr.map(x=>`<tr><td>${x.gRank}</td><td>${esc(x.name)}</td><td>${x.p}</td><td>${x.allRank}</td></tr>`).join('')||'<tr><td colspan="4" class="empty">无数据</td></tr>')+
     '</tbody></table>';
 }
