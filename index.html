@@ -423,7 +423,7 @@ table.data.my-list{min-width:0}
 const SUPABASE_URL = 'https://rdwbtyecityxopofjokj.supabase.co';
 const SUPABASE_ANON_KEY = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InJkd2J0eWVjaXR5eG9wb2Zqb2tqIiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTI4NDg0MzgsImV4cCI6MjEwODQyNDQzOH0.s8zcarl9bhJn1_yOtchGr1gWYCBhtM8-puiGmChFk0s';
 const EMAIL_DOMAIN = '@banji.local';
-const APP_VERSION = '2.1.5';
+const APP_VERSION = '2.1.6';
 
 /* 正式版 V2.0.0：默认连接上述 Supabase 项目；本地调试时可在页面加载前注入
    window.__SB_OVERRIDE__ = { url, key } 临时指向其他项目 */
@@ -3501,6 +3501,81 @@ function periodSelItems(pItems, type){
   out.push(...rest.filter(x=>!x.has_summary).slice(0,2));
   return { curKey, items: out };
 }
+
+// ---------- 周期内小组内部排名（V2.1.6） ----------
+const _grSel={week:{},month:{}}, _grData={};
+function sidDate(v){ return v?String(v).slice(0,10):''; }
+// 优先用汇总快照里的 individuals（与卡片里的排名口径一致）；缺失时按记录实时计算
+function groupRankRows(sd,ed,individuals){
+  let rows;
+  if(Array.isArray(individuals)&&individuals.length){
+    rows=individuals.map(x=>({name:String(x.name||''),g:String(x.group_name||''),p:Number(x.total||0)}));
+  }else{
+    const tot={};
+    (DB.records||[]).forEach(r=>{
+      if(String(r.status||'')!=='正常') return;
+      const d=String(r.record_date||''); if(!d) return;
+      if(sd&&d<sidDate(sd)) return; if(ed&&d>sidDate(ed)) return;
+      if(!r.student_id) return;
+      tot[r.student_id]=(tot[r.student_id]||0)+Number(r.points||0);
+    });
+    rows=(DB.students||[]).map(s=>({name:String(s.name||''),g:String(s.group_name||''),p:tot[s.id]||0}));
+  }
+  const sorted=rows.slice().sort((a,b)=> b.p-a.p || a.name.localeCompare(b.name,'zh'));
+  let prev=null, rk=0;
+  sorted.forEach((x,i)=>{ if(prev===null||x.p!==prev){ rk=i+1; prev=x.p; } x.allRank=rk; });
+  const gs=[...new Set(rows.map(x=>x.g).filter(Boolean))].sort((a,b)=>Number(a)-Number(b));
+  const by={};
+  gs.forEach(g=>{
+    const arr=sorted.filter(x=>x.g===g);
+    let pr=null, gr=0;
+    arr.forEach((x,i)=>{ if(pr===null||x.p!==pr){ gr=i+1; pr=x.p; } x.gRank=gr; });
+    by[g]=arr;
+  });
+  return {gs,by};
+}
+function groupRankBody(scope,key){
+  const d=_grData[scope+':'+key]||{gs:[],by:{}};
+  const {gs,by}=d;
+  const sel=_grSel[scope][key]||'all';
+  if(!gs.length) return '<div class="empty">暂无数据</div>';
+  if(sel==='all'){
+    return '<table class="data"><thead><tr><th>小组</th><th>#</th><th>姓名</th><th>周期积分</th><th>全班排名</th></tr></thead><tbody>'+
+      gs.map(g=>{
+        const arr=by[g]||[];
+        const gt=arr.reduce((s,x)=>s+x.p,0);
+        return `<tr style="background:var(--bg-soft)"><td colspan="5"><b>第${esc(g)}组</b> <span class="dim small">合计 ${gt} 分 · ${arr.length} 人</span></td></tr>`+
+          arr.map(x=>`<tr><td></td><td>${x.gRank}</td><td>${esc(x.name)}</td><td>${x.p}</td><td>${x.allRank}</td></tr>`).join('');
+      }).join('')+'</tbody></table>';
+  }
+  const arr=by[sel]||[];
+  const gt=arr.reduce((s,x)=>s+x.p,0);
+  return `<div class="dim small" style="margin:6px 0 8px">第${esc(sel)}组 · 合计 <b>${gt}</b> 分 · ${arr.length} 人</div>
+    <table class="data"><thead><tr><th>#</th><th>姓名</th><th>周期积分</th><th>全班排名</th></tr></thead><tbody>`+
+    (arr.map(x=>`<tr><td>${x.gRank}</td><td>${esc(x.name)}</td><td>${x.p}</td><td>${x.allRank}</td></tr>`).join('')||'<tr><td colspan="4" class="empty">无数据</td></tr>')+
+    '</tbody></table>';
+}
+function groupRankCard(scope,key,individuals,sd,ed){
+  if(isStudent()) return '';
+  const frozen=Array.isArray(individuals)&&individuals.length>0;
+  const d=groupRankRows(sd,ed,frozen?individuals:null);
+  _grData[scope+':'+key]=d;
+  const sel=_grSel[scope][key]||'all';
+  const opts='<option value="all">全部小组</option>'+d.gs.map(g=>`<option value="${esc(g)}"${sel===g?' selected':''}>第${esc(g)}组</option>`).join('');
+  return `<div class="card" id="grcard_${scope}_${esc(key)}">
+    <div class="toolbar"><h3 style="margin:0;font-size:15px">组内排名</h3>
+      <span class="lbl">小组</span>
+      <select class="field" onchange="setGroupRank('${scope}','${esc(key)}',this.value)">${opts}</select>
+      <span class="dim small">${frozen?'按该周期汇总快照':'该周期无快照，按当前记录实时统计'}；并列同名次</span></div>
+    <div id="grbox_${scope}_${esc(key)}">${groupRankBody(scope,key)}</div>
+  </div>`;
+}
+function setGroupRank(scope,key,val){
+  _grSel[scope][key]=val;
+  const box=document.getElementById('grbox_'+scope+'_'+key);
+  if(box) box.innerHTML=groupRankBody(scope,key);
+}
+
 async function renderWeekSummaries(){
   const r=await rpc('list_weekly_summaries',{ p_limit:20 });
   if(r.code!==0){ document.getElementById('sumBody').innerHTML=`<div class="card"><div class="empty">${esc(r.msg)}</div></div>`; return; }
@@ -3554,7 +3629,7 @@ async function renderWeekSummaries(){
         </div>
         <div class="dim small">奖励小组：${(s.reward_groups||[]).map(g=>g.group_name||g).join('、')||'无'}　｜　惩罚小组：${(s.penalty_groups||[]).map(g=>g.group_name||g).join('、')||'无'}</div>
         <div class="dim small">建议奖励小组：${esc(((s.reward_groups||[]).map(g=>g.group_name).join('、'))||'无')}　｜　建议惩罚小组：${esc(((s.penalty_groups||[]).map(g=>g.group_name).join('、'))||'无')}　｜　抽奖请到「奖惩抽选 → 小组（集体）」由执行小组及以上手动进行</div>`}
-      </div>`;
+      </div>`+(isStudent()?'':groupRankCard('week',String(w.period_key||''),(w.summary||{}).individuals,w.range_start,w.range_end));
   }).join('') : `<div class="card"><div class="empty">暂无周汇总。由管理员点「汇总本周 / 立即汇总上周」生成。</div></div>`);
 }
 function monthPeriodLabel(key){
@@ -3572,6 +3647,7 @@ async function renderSettlements(){
   const statusName={done:['已完成','badge-ok'],running:['进行中','badge-warn'],failed:['失败','badge-danger'],rolled_back:['已回滚','badge-dim']};
   const mperiodsR=await rpc('list_summary_periods',{ p_type:'month', p_limit:60 });
   const mItems=(mperiodsR.code===0&&mperiodsR.data&&mperiodsR.data.items)||[];
+  const _mpOf=(k)=>(mItems||[]).find(x=>String(x.period_key)===String(k))||{};
   const head = `
     <div class="card">
       <div class="toolbar">
@@ -3609,7 +3685,7 @@ async function renderSettlements(){
         <div class="kv"><span>奖励次数 / 惩罚次数</span><b>${rsum} / ${psum}</b></div>
       </div>
       <div class="dim small">按排名惩罚名单：${sc.length?esc(sc.map(x=>x.name||x.student_name||'').join('、')):'无'}</div>
-    </div>`;
+    </div>`+(isStudent()?'':groupRankCard('month',String(s.period_key||''),(s.summary||{}).individuals,_mpOf(s.period_key).start_date,_mpOf(s.period_key).end_date));
   }).join('');
   document.getElementById('sumBody').innerHTML = head + (cards || `<div class="card"><div class="empty">暂无月度结算记录</div></div>`);
   // 下拉默认选中「最近一个有结算的月」，避免默认停在「进行中（尚无结算）」上
