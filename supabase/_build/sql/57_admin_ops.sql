@@ -67,9 +67,17 @@ begin
   perform public.require_role(array['super_admin','admin','executive'], '只有管理员、班主任或执行小组可以手动汇总');
 
   if p_boundary_id is null then
+    -- V2.1.2：优先「本周」（今天落在起止日期之间），否则取最近一个已结束的周
     select * into v_b from public.boundaries
-     where type = 'week' and boundary_at <= now()
-     order by boundary_at desc limit 1;
+     where type = 'week' and start_date is not null and end_date is not null
+       and start_date <= public.bj_today() and end_date >= public.bj_today()
+     order by start_date desc limit 1;
+    if v_b.id is null then
+      select * into v_b from public.boundaries
+       where type = 'week' and start_date is not null and end_date is not null
+         and end_date < public.bj_today()
+       order by start_date desc limit 1;
+    end if;
   else
     select * into v_b from public.boundaries where id = p_boundary_id;
   end if;
@@ -80,8 +88,8 @@ begin
   if v_b.type <> 'week' then
     raise exception '该分隔点不是周分隔点';
   end if;
-  if v_b.boundary_at > now() then
-    raise exception '该周尚未结束，不能汇总';
+  if v_b.start_date is not null and v_b.start_date > public.bj_today() then
+    raise exception '该周尚未开始，不能汇总';
   end if;
 
   -- 周分隔点关闭的是「上一周」，周期键必须按关闭的那一周推导（不能用分隔点自身所在周）
@@ -104,10 +112,12 @@ begin
   v_draws := coalesce((v_res->>'penalty_group_chances')::int, 0);
 
   perform public.write_audit('admin_run_weekly_summary', 'boundary', v_b.id::text,
-    jsonb_build_object('week_key', v_key, 'reward_chances', v_added, 'penalty_draws', v_draws));
+    jsonb_build_object('week_key', v_key, 'reward_chances', v_added, 'penalty_draws', v_draws,
+                       'in_progress', (v_b.end_date is not null and v_b.end_date >= public.bj_today())));
 
   return jsonb_build_object(
     'week_key', v_key, 'boundary_id', v_b.id,
+    'in_progress', (v_b.end_date is not null and v_b.end_date >= public.bj_today()),
     'reward_chances', v_added, 'penalty_draws', v_draws, 'summary', v_res);
 end;
 $$;
@@ -117,20 +127,33 @@ grant execute on function public.admin_run_weekly_summary(uuid) to authenticated
 -- ------------------------------------------------------------
 -- 7.3 手动月汇总（覆盖重算）
 -- ------------------------------------------------------------
-create or replace function public.admin_run_monthly_summary(p_boundary_id uuid default null)
+drop function if exists public.admin_run_monthly_summary(uuid);
+create or replace function public.admin_run_monthly_summary(
+  p_boundary_id uuid default null,
+  p_end_period  boolean default false,
+  p_auto_draw   boolean default true
+)
 returns jsonb
 language plpgsql security definer set search_path = public, extensions as $$
 declare
   v_b   public.boundaries;
   v_key text;
   v_res jsonb;
+  v_ended boolean := false;
 begin
   perform public.require_role(array['super_admin','admin','executive'], '只有管理员、班主任或执行小组可以手动汇总');
 
   if p_boundary_id is null then
+    -- V2.1.1：优先「进行中」的月周期（end_date 为空），否则取最近已开始的月周期
     select * into v_b from public.boundaries
-     where type = 'month' and boundary_at <= now()
-     order by boundary_at desc limit 1;
+     where type = 'month' and start_date is not null and end_date is null
+       and start_date <= public.bj_today()
+     order by start_date desc limit 1;
+    if v_b.id is null then
+      select * into v_b from public.boundaries
+       where type = 'month' and start_date is not null and start_date <= public.bj_today()
+       order by start_date desc limit 1;
+    end if;
   else
     select * into v_b from public.boundaries where id = p_boundary_id;
   end if;
@@ -141,12 +164,36 @@ begin
   if v_b.type <> 'month' then
     raise exception '该分隔点不是月分隔点';
   end if;
-  if v_b.boundary_at > now() then
-    raise exception '该月尚未结束，不能汇总';
+  -- V2.1.5：「提前结束本月」会让 boundary_at 落在明天，所以不能用 boundary_at 判断是否未开始
+  if v_b.start_date is null then
+    raise exception '该月周期缺少起始日期，请先在「设置 → 周期定义」补全';
+  end if;
+  if v_b.start_date > public.bj_today() then
+    raise exception '该月尚未开始，不能汇总';
   end if;
 
   -- 月分隔点关闭的是「上一个月」，周期键按被结算的月份推导（settlements.period_key 用的是这个）
   v_key := v_b.period_key;
+
+  -- V2.1.5：可选「同步结束本月」——把进行中的月周期结束日期设为今天，再走正常结算
+  if coalesce(p_end_period, false) then
+    if v_b.end_date is not null then
+      raise exception '该月周期已结束（% ~ %），如需重算请直接重新结算',
+        to_char(v_b.start_date,'YYYY-MM-DD'), to_char(v_b.end_date,'YYYY-MM-DD');
+    end if;
+    if v_b.start_date > public.bj_today() then
+      raise exception '该月尚未开始，不能结束';
+    end if;
+    update public.boundaries
+       set end_date = greatest(v_b.start_date, public.bj_today()),
+           boundary_at = (greatest(v_b.start_date, public.bj_today()) + 1)::timestamp at time zone 'Asia/Shanghai',
+           deprecated = false
+     where id = v_b.id
+    returning * into v_b;
+    v_ended := true;
+    perform public.write_audit('admin_end_month', 'boundary', v_b.id::text,
+      jsonb_build_object('month_key', v_key, 'end_date', v_b.end_date, 'boundary_at', v_b.boundary_at));
+  end if;
 
   -- 覆盖：旧结算记录标记为已回滚（保留审计痕迹），清掉该月已生成的次数与自动抽选
   update public.settlements
@@ -162,13 +209,15 @@ begin
   delete from public.lottery_group_chances where period_key = v_key;
   update public.boundaries set settled = false where id = v_b.id;
 
-  v_res := public.monthly_settle(v_b.id);
+  v_res := public.monthly_settle(v_b.id, coalesce(p_auto_draw, true));
 
   perform public.write_audit('admin_run_monthly_summary', 'boundary', v_b.id::text,
-    jsonb_build_object('month_key', v_key));
+    jsonb_build_object('month_key', v_key, 'ended_period', v_ended, 'auto_draw', coalesce(p_auto_draw,true)));
 
-  return jsonb_build_object('month_key', v_key, 'boundary_id', v_b.id, 'summary', v_res);
+  return jsonb_build_object('month_key', v_key, 'boundary_id', v_b.id,
+    'ended_period', v_ended, 'auto_draw', coalesce(p_auto_draw,true),
+    'end_date', v_b.end_date, 'in_progress', (v_b.end_date is null), 'summary', v_res);
 end;
 $$;
-revoke all on function public.admin_run_monthly_summary(uuid) from public, anon, authenticated;
-grant execute on function public.admin_run_monthly_summary(uuid) to authenticated;
+revoke all on function public.admin_run_monthly_summary(uuid, boolean, boolean) from public, anon, authenticated;
+grant execute on function public.admin_run_monthly_summary(uuid, boolean, boolean) to authenticated;

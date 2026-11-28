@@ -1,4 +1,4 @@
-﻿<!DOCTYPE html>
+<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
 <meta charset="UTF-8">
@@ -423,7 +423,7 @@ table.data.my-list{min-width:0}
 const SUPABASE_URL = 'https://rdwbtyecityxopofjokj.supabase.co';
 const SUPABASE_ANON_KEY = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InJkd2J0eWVjaXR5eG9wb2Zqb2tqIiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTI4NDg0MzgsImV4cCI6MjEwODQyNDQzOH0.s8zcarl9bhJn1_yOtchGr1gWYCBhtM8-puiGmChFk0s';
 const EMAIL_DOMAIN = '@banji.local';
-const APP_VERSION = '2.1.4';
+const APP_VERSION = '2.1.5';
 
 /* 正式版 V2.0.0：默认连接上述 Supabase 项目；本地调试时可在页面加载前注入
    window.__SB_OVERRIDE__ = { url, key } 临时指向其他项目 */
@@ -748,10 +748,27 @@ async function refreshPeriodState(){
   return { code:0, data: r.data };
 }
 
+/* PostgREST 单次响应受 max-rows 限制（Supabase 默认 1000 行），
+   这里的表会持续增长，必须分页取全，否则明细/汇总会悄悄少数据。 */
+async function fetchAllRows(buildQuery, pageSize){
+  const size = pageSize || 1000;
+  const out = [];
+  for(let from=0, guard=0; guard<200; guard++){
+    const { data, error } = await buildQuery().range(from, from + size - 1);
+    if(error) return { error };
+    const rows = data || [];
+    out.push(...rows);
+    if(rows.length < size) break;
+    from += size;
+  }
+  return { data: out };
+}
 async function fetchAllData(){
   const [s, r, rl, bd] = await Promise.all([
     sb.from('students').select('*'),
-    sb.from('records').select('*'),
+    fetchAllRows(()=> sb.from('records').select('*')
+      .order('created_at', { ascending: true })
+      .order('id', { ascending: true })),
     sb.from('rules').select('*'),
     sb.from('boundaries').select('*').order('boundary_at', { ascending: false }),
   ]);
@@ -3558,14 +3575,14 @@ async function renderSettlements(){
   const head = `
     <div class="card">
       <div class="toolbar">
-        ${isTeacher()?`<button class="btn btn-primary btn-sm" onclick="runMonthlySummary()">${mItems.some(x=>!x.boundary_at)?'结算当前月（截至今天）':'立即结算上月'}</button>`:''}
+        ${isTeacher()?`<button class="btn btn-primary btn-sm" onclick="runMonthlySummary()">${mItems.some(x=>!x.end_date)?'结算当前月（截至今天）':'立即结算上月'}</button>`:''}
         <span class="lbl">查看周期</span>
         <select class="field" id="sumMonthSel">
           ${(()=>{const s=periodSelItems(mItems,'month');return s.items.map(x=>`<option value="${esc(x.period_key)}">${esc(periodRangeText(x,'month'))}${String(x.period_key)===s.curKey?'（本月）':''}${x.has_summary?'':'（尚无结算）'}</option>`).join('');})()}
         </select>
         <button class="btn btn-sm" onclick="viewPeriodSummary('month')">查看该周期</button>
         ${isTeacher()?`<button class="btn btn-sm btn-primary" onclick="resumPeriod('month')">重新结算该周期</button>`:''}
-        <span class="dim small">结算不自动执行：由管理员手动触发。可结算「进行中」的月（截至今天），同一周期多次结算以最新一次为准（旧结算标记为已回滚）。</span>
+        <span class="dim small">结算不自动执行：由管理员手动触发。点「结算当前月」会询问是否<b>同步结束本月</b>：结束则结算并自动抽选、本月冻结；不结束则只生成汇总（不抽选、次数保留）。同一周期多次结算以最新一次为准。</span>
       </div>
     </div>`;
   const cards = list.map(s=>{
@@ -3587,7 +3604,7 @@ async function renderSettlements(){
         ${isAdmin()?`<button class="btn btn-sm btn-ghost" onclick="runMonthlyByKey('${esc(s.period_key||'')}')">重新结算</button>`:''}
       </div>
       <div class="grid-2">
-        <div class="kv"><span>自动抽选</span><b>${esc(String(s.auto_draw_count||0))} 次</b></div>
+        <div class="kv"><span>自动抽选</span><b>${sm.auto_draw_skipped?'未抽选（次数保留）':(esc(String(s.auto_draw_count||0))+' 次')}</b></div>
         <div class="kv"><span>奖励人数 / 惩罚人数</span><b>${rw} / ${pn}</b></div>
         <div class="kv"><span>奖励次数 / 惩罚次数</span><b>${rsum} / ${psum}</b></div>
       </div>
@@ -3660,12 +3677,66 @@ async function runWeeklySummary(boundaryId){
   });
 }
 async function runMonthlySummary(boundaryId){
-  confirmDialog('立即结算', '将删除该月已有自动抽选与次数，并按最新数据重新结算（覆盖旧结果），确定吗？', async ()=>{
-    const r=await rpc('admin_run_monthly_summary', boundaryId?{ p_boundary_id:boundaryId }:{} );
-    if(r.code!==0){ toast(r.msg,'err'); return; }
-    toast('月度结算已更新','ok');
-    await reloadData(false); renderSettlements();
-  });
+  if(boundaryId){
+    confirmDialog('立即结算', '将删除该月已有自动抽选与次数，并按最新数据重新结算（覆盖旧结果），确定吗？', async ()=>{
+      const r=await rpc('admin_run_monthly_summary',{ p_boundary_id:boundaryId });
+      if(r.code!==0){ toast(r.msg,'err'); return; }
+      toast('月度结算已更新','ok');
+      await reloadData(false); renderSettlements();
+    });
+    return;
+  }
+  // 结算「当前月」：先确认是否同步结束本月周期（V2.1.5）
+  const r=await rpc('list_summary_periods',{ p_type:'month', p_limit:60 });
+  const items=(r.code===0&&r.data&&r.data.items)||[];
+  const cur=periodSelItems(items,'month').curKey;
+  const item=items.find(x=>String(x.period_key)===String(cur))||{};
+  if(item.end_date){   // 本月其实已经结束了：走普通结算
+    confirmDialog('立即结算', '本月周期已结束，将按最新数据重新结算（覆盖旧结果），确定吗？', async ()=>{
+      const rr=await rpc('admin_run_monthly_summary',{ p_boundary_id:item.boundary_id });
+      if(rr.code!==0){ toast(rr.msg,'err'); return; }
+      toast('月度结算已更新','ok');
+      await reloadData(false); renderSettlements();
+    });
+    return;
+  }
+  openMonthSettleDialog(item);
+}
+function openMonthSettleDialog(item){
+  const label=item&&item.start_date?('本月（'+fmtDay(item.start_date)+' 起，进行中）'):'当前月';
+  const mins=(APP.config&&APP.config.maintenance_minutes)||30;
+  openModal(`
+    <h3>结算当前月</h3>
+    <p>即将结算 ${esc(label)}，统计范围截至今天。是否同时结束本月周期？</p>
+    <div class="card" style="background:var(--bg-2);margin:10px 0">
+      <div class="kv"><span>同步结束本月</span><b>结束日期设为今天</b></div>
+      <div class="dim small" style="margin-bottom:8px">→ 结算后未使用的抽选次数<b>自动抽完</b>；本月积分冻结；会进入约 ${mins} 分钟只读维护；之后请在「周期定义」里开下一个月。</div>
+      <div class="kv"><span>仅汇总结算</span><b>不结束周期</b></div>
+      <div class="dim small">→ 只生成月度汇总（奖励/惩罚次数、名单）；<b>不自动抽选</b>，次数保留，等本月真正结束后再结算时统一抽选。</div>
+    </div>
+    <div class="modal-actions">
+      <button class="btn" onclick="closeModal()">取消</button>
+      <button class="btn" onclick="doMonthSettle(false)">仅汇总结算</button>
+      <button class="btn btn-primary" onclick="doMonthSettle(true)">同步结束本月并抽选</button>
+    </div>`);
+}
+async function doMonthSettle(endPeriod){
+  closeModal();
+  let r=await rpc('admin_run_monthly_summary',{ p_end_period: !!endPeriod, p_auto_draw: !!endPeriod });
+  if(r.code!==0 && /不存在|does not exist|schema cache|Could not find/i.test(String(r.msg||''))){
+    // 数据库还没升级到 2.1.5：退回旧调用方式，保证按钮仍可用
+    const r2=await rpc('admin_run_monthly_summary',{});
+    if(r2.code===0){
+      toast('数据库尚未升级到 2.1.5（请先在 SQL Editor 执行补丁），本次按旧逻辑结算','warn');
+      await reloadData(false); renderSettlements(); return;
+    }
+  }
+  if(r.code!==0){ toast(r.msg,'err'); return; }
+  const d=r.data||{};
+  toast(endPeriod
+    ? ('已结束本月并完成结算：自动抽选 '+String(((d.summary||{}).auto_draw_count)||0)+' 次')
+    : '已生成本月汇总（未结束周期、未自动抽选）', 'ok');
+  await reloadData(false); renderSettlements();
 }
 function runMonthlyByKey(monthKey){
   const bd=(DB.boundaries||[]).find(function(b){ return b.type==='month' && (b.period_key===monthKey || String(b.period_key||'').slice(0,7)===monthKey); });

@@ -37,6 +37,7 @@ declare
   v_repr     uuid;
   v_members  jsonb;
   v_draw_id  uuid;
+  v_in_progress boolean := false;
 begin
   select * into v_b from public.boundaries where id = p_boundary_id;
   if v_b.id is null then
@@ -54,12 +55,14 @@ begin
   if v_b.start_date is null or v_b.end_date is null then
     raise exception '该周周期缺少起止日期，请先在「设置 → 周期定义」补全';
   end if;
+  -- V2.1.2：允许汇总「进行中」的周，统计范围截至今天（结束日期在未来的周）
+  v_in_progress := v_b.end_date > public.bj_today();
   v_sd := v_b.start_date;
-  v_ed := v_b.end_date + 1;                       -- 取不含上界
+  v_ed := least(v_b.end_date, public.bj_today()) + 1;   -- 取不含上界
   v_start := v_sd::timestamp at time zone 'Asia/Shanghai';
   v_end   := v_ed::timestamp at time zone 'Asia/Shanghai';
   v_week_key := v_b.period_key;
-  v_month_key := coalesce(public.period_key_of('month', v_b.end_date), public.current_month_key());
+  v_month_key := coalesce(public.period_key_of('month', least(v_b.end_date, public.bj_today())), public.current_month_key());
 
   select coalesce((public.cfg()->>'week_reward_top_groups')::int, 3),
          coalesce((public.cfg()->>'week_penalty_bottom_groups')::int, 3)
@@ -162,6 +165,7 @@ begin
   v_summary := v_summary || jsonb_build_object(
     'effects_done', true,
     'snapshot_only', true,
+    'in_progress', v_in_progress,
     'reward_chances_added', 0,
     'penalty_draws', 0,
     'reward_group_chances', 0,
@@ -193,7 +197,8 @@ revoke all on function public.weekly_snapshot(uuid) from public, anon, authentic
 -- ------------------------------------------------------------
 -- 月结算：快照 + 奖励/惩罚次数 + 第二类 + 功能卡过期 + 未用次数自动抽选
 -- ------------------------------------------------------------
-create or replace function public.monthly_settle(p_boundary_id uuid)
+drop function if exists public.monthly_settle(uuid);
+create or replace function public.monthly_settle(p_boundary_id uuid, p_auto_draw boolean default true)
 returns jsonb
 language plpgsql security definer set search_path = public, extensions as $$
 declare
@@ -223,6 +228,7 @@ declare
   v_penalty_rows jsonb;
   v_auto       int;
   v_rec_cnt    int := 0;
+  v_in_progress boolean := false;
 begin
   select * into v_b from public.boundaries where id = p_boundary_id;
   if v_b.id is null then
@@ -232,30 +238,48 @@ begin
     raise exception '该分隔点不是月分隔点';
   end if;
 
-  select * into v_st from public.settlements
-   where boundary_id = p_boundary_id and status <> 'rolled_back';
-  if v_st.id is not null and v_st.status = 'done' then
-    return v_st.summary;
-  end if;
-
   if v_b.start_date is null then
     raise exception '该月周期缺少起始日期，请先在「设置 → 周期定义」补全';
   end if;
-  if v_b.end_date is null then
-    raise exception '该月周期尚未结束（未填结束日期），不能结算';
-  end if;
+
+  -- V2.1.1：允许对「进行中」的月周期结算，结算范围截至今天；同一周期多次结算以最新一次为准
+  v_in_progress := v_b.end_date is null;
   v_sd := v_b.start_date;
-  v_ed := v_b.end_date + 1;                       -- 取不含上界
+  v_ed := coalesce(v_b.end_date, public.bj_today()) + 1;   -- 取不含上界
   v_start := v_sd::timestamp at time zone 'Asia/Shanghai';
   v_end   := v_ed::timestamp at time zone 'Asia/Shanghai';
   v_month_key := v_b.period_key;
 
-  -- 维护窗口（设计：月结算期间全站只读 30 分钟）
-  update public.app_config
-     set maintenance_until = greatest(coalesce(maintenance_until, v_b.boundary_at), v_b.boundary_at)
-                             + make_interval(mins => maintenance_minutes),
-         updated_at = now()
-   where id = 1;
+  select * into v_st from public.settlements
+   where boundary_id = p_boundary_id and status <> 'rolled_back';
+  if v_st.id is not null and v_st.status = 'done' then
+    if not v_in_progress then
+      return v_st.summary;                        -- 已结束的周期：幂等返回既有结算
+    end if;
+    -- 进行中的周期：允许重算，把上一次结算标记为回滚，并清掉上次生成的次数与抽选
+    update public.settlements
+       set status = 'rolled_back',
+           note = coalesce(nullif(note, ''), '') || '（进行中周期重新结算覆盖）'
+     where id = v_st.id;
+    delete from public.lottery_draws
+     where period_key = v_month_key
+       and source in ('auto', 'monthly_group_penalty', 'weekly_group', 'weekly_group_reward', 'weekly_group_penalty');
+    delete from public.lottery_chances where period_key = v_month_key;
+    delete from public.lottery_group_chances where period_key = v_month_key;
+    update public.boundaries set settled = false where id = p_boundary_id;
+  end if;
+
+  -- 维护窗口（设计：月结算期间全站只读 30 分钟）；进行中的周期结算不加维护锁，避免锁住正在录分的班级
+  if not v_in_progress then
+    -- V2.1.5：可以提前结束本月再结算（boundary_at 在未来），此时维护窗口从「现在」算起，
+    -- 否则会一直锁到 boundary_at + 时长，把白天锁成只读
+    update public.app_config
+       set maintenance_until = (case when v_b.boundary_at > now() then now()
+                                     else greatest(coalesce(maintenance_until, v_b.boundary_at), v_b.boundary_at) end)
+                               + make_interval(mins => maintenance_minutes),
+           updated_at = now()
+     where id = 1;
+  end if;
 
   select coalesce((public.cfg()->>'second_class_count')::int, 10),
          coalesce((public.cfg()->>'reward_threshold')::numeric, 10),
@@ -263,8 +287,11 @@ begin
          coalesce((public.cfg()->>'month_reward_top_n')::int, 15)
     into v_n, v_reward_thr, v_penalty_thr, v_top_n;
 
-  insert into public.settlements (period_key, boundary_id, started_at, status)
-  values (v_month_key, p_boundary_id, now(), 'running');
+  insert into public.settlements (period_key, boundary_id, started_at, status, note)
+  values (v_month_key, p_boundary_id, now(), 'running',
+          case when v_in_progress
+               then format('进行中周期结算（截至 %s）', to_char(public.bj_today(), 'YYYY-MM-DD'))
+               else null end);
 
   -- V2.0.14：当月没有任何有效记录时只写空结算，不产生任何次数/抽选/第二类名单
   select count(*) into v_rec_cnt
@@ -281,7 +308,7 @@ begin
       'reward', jsonb_build_object('rows', '[]'::jsonb, 'forfeit', '[]'::jsonb),
       'penalty', jsonb_build_object('rows', '[]'::jsonb),
       'auto_draw_count', 0, 'cards_expired', 0,
-      'empty_month', true, 'generated_at', now());
+      'empty_month', true, 'in_progress', v_in_progress, 'generated_at', now());
     update public.settlements
        set status = 'done', finished_at = now(), summary = v_summary,
            second_class = '[]'::jsonb, auto_draw_count = 0
@@ -531,16 +558,18 @@ begin
     ) g
    where true;
 
-  -- 未用次数自动抽选（奖励池 + 惩罚池）
-  for v_p in
-    select distinct c.student_id from public.lottery_chances c
-     where c.period_key = v_month_key and c.used_count < c.amount
-  loop
-    v_auto := public.auto_draw_chances(v_p.student_id, 'reward', v_month_key, 'auto');
-    v_auto_total := v_auto_total + v_auto;
-    v_auto := public.auto_draw_chances(v_p.student_id, 'penalty', v_month_key, 'auto');
-    v_auto_total := v_auto_total + v_auto;
-  end loop;
+  -- 未用次数自动抽选（奖励池 + 惩罚池）；V2.1.5 允许「只汇总结算不抽选」
+  if coalesce(p_auto_draw, true) then
+    for v_p in
+      select distinct c.student_id from public.lottery_chances c
+       where c.period_key = v_month_key and c.used_count < c.amount
+    loop
+      v_auto := public.auto_draw_chances(v_p.student_id, 'reward', v_month_key, 'auto');
+      v_auto_total := v_auto_total + v_auto;
+      v_auto := public.auto_draw_chances(v_p.student_id, 'penalty', v_month_key, 'auto');
+      v_auto_total := v_auto_total + v_auto;
+    end loop;
+  end if;
 
   v_summary := jsonb_build_object(
     'type', 'month',
@@ -554,7 +583,9 @@ begin
     'reward', jsonb_build_object('rows', v_reward_rows, 'forfeit', v_forfeit),
     'penalty', jsonb_build_object('rows', v_penalty_rows),
     'auto_draw_count', v_auto_total,
+    'auto_draw_skipped', not coalesce(p_auto_draw, true),
     'cards_expired', v_cards_exp,
+    'in_progress', v_in_progress,
     'generated_at', now()
   );
 
@@ -564,18 +595,24 @@ begin
    where boundary_id = p_boundary_id and status <> 'rolled_back';
   update public.boundaries set settled = true where id = p_boundary_id;
 
-  perform public.notify_audience('admins', '月度结算完成',
-    format('%s 月结算完成：第二类 %s 人，自动抽选 %s 次，过期功能卡 %s 张。请核对汇总。',
-           v_month_key, jsonb_array_length(v_second), v_auto_total, v_cards_exp),
+  perform public.notify_audience('admins', case when coalesce(p_auto_draw,true) then '月度结算完成' else '月度汇总结算完成（未抽选）' end,
+    format('%s %s：第二类 %s 人，%s，过期功能卡 %s 张。请核对汇总。',
+           v_month_key, case when v_in_progress then '周期进行中结算完成' else '月结算完成' end,
+           jsonb_array_length(v_second),
+           case when coalesce(p_auto_draw,true) then format('自动抽选 %s 次', v_auto_total)
+                else '按选择未自动抽选（次数保留）' end,
+           v_cards_exp),
     'period', 'settlement', (select id from public.settlements
                               where boundary_id = p_boundary_id and status <> 'rolled_back' limit 1));
   perform public.write_audit('monthly_settle', 'boundary', p_boundary_id::text,
     jsonb_build_object('month_key', v_month_key, 'penalty_rank_list', jsonb_array_length(v_second),
-                       'auto_draw_count', v_auto_total, 'cards_expired', v_cards_exp));
+                       'auto_draw_count', v_auto_total, 'cards_expired', v_cards_exp,
+                       'auto_draw', coalesce(p_auto_draw,true), 'in_progress', v_in_progress));
   return v_summary;
 end;
 $$;
-revoke all on function public.monthly_settle(uuid) from public, anon, authenticated;
+revoke all on function public.monthly_settle(uuid, boolean) from public, anon, authenticated;
+grant execute on function public.monthly_settle(uuid, boolean) to authenticated;
 
 -- ------------------------------------------------------------
 -- 轮询作业入口（pg_cron 每 10 分钟；也可管理员手动触发）
