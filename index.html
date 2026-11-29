@@ -423,7 +423,8 @@ table.data.my-list{min-width:0}
 const SUPABASE_URL = 'https://rdwbtyecityxopofjokj.supabase.co';
 const SUPABASE_ANON_KEY = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InJkd2J0eWVjaXR5eG9wb2Zqb2tqIiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTI4NDg0MzgsImV4cCI6MjEwODQyNDQzOH0.s8zcarl9bhJn1_yOtchGr1gWYCBhtM8-puiGmChFk0s';
 const EMAIL_DOMAIN = '@banji.local';
-const APP_VERSION = '2.1.8';
+const APP_VERSION = '2.1.9';
+const NORM_GROUP_SIZE = 7;  // 小组积分按 7 人标准折算（人均 × 7）
 
 /* 正式版 V2.0.0：默认连接上述 Supabase 项目；本地调试时可在页面加载前注入
    window.__SB_OVERRIDE__ = { url, key } 临时指向其他项目 */
@@ -3053,7 +3054,8 @@ async function renderLotGroupArea(modeBar){
     return `<tr>
       <td>${canDraw&&!drawn?`<input type="checkbox" class="lot-group-chk" value="${esc(g.group_name)}">`:''}</td>
       <td><b>${esc(g.group_name)}</b>${sug?' <span class="badge-status badge-ok">建议</span>':''}</td>
-      <td>${esc(String(g.total==null?'':g.total))}</td>
+      <td><b>${esc(String((g.norm_total==null?g.total:g.norm_total)==null?'':(g.norm_total==null?g.total:g.norm_total)))}</b>${(g.members!=null&&g.members!==NORM_GROUP_SIZE)?' <span class="dim small">·折算</span>':''}</td>
+      <td class="dim">${esc(String(g.total==null?'':g.total))}</td>
       <td>${esc(String(g.pos==null?'':g.pos))}</td>
       <td>${drawn?`<span class="badge-status badge-warn">已抽</span> ${esc(title)}`:'<span class="dim small">未抽</span>'}</td>
       <td class="nowrap">${canDraw?(drawn?`<span class="dim small">${esc(at?fmtDateTime(at):'')}</span>`:`<button class="btn btn-sm ${_lotPool==='reward'?'btn-primary':'btn-danger'}" onclick="drawGroupManual('${esc(g.group_name)}')">抽${esc(poolName)}</button>`):'<span class="dim small">仅执行小组及以上可操作</span>'}</td>
@@ -3068,7 +3070,7 @@ async function renderLotGroupArea(modeBar){
         <button class="btn btn-sm btn-primary" onclick="batchDrawGroup()">批量抽${esc(poolName)}</button>`:''}
       </div>
       <div class="dim small" style="margin-bottom:8px">周汇总产出排名与建议名单。由执行小组及以上在下方手动为小组抽奖；每组每池每周限一次，如需重抽请先在「仓库管理」作废上次结果。</div>
-      ${groups.length?`<div class="table-wrap"><table class="data data-compact"><thead><tr><th></th><th>小组</th><th>本周积分</th><th>排名</th><th>${esc(poolName)}状态</th><th>操作</th></tr></thead><tbody>${rows}</tbody></table></div>`
+      ${groups.length?`<div class="table-wrap"><table class="data data-compact"><thead><tr><th></th><th>小组</th><th>折算分</th><th>原始分</th><th>排名</th><th>${esc(poolName)}状态</th><th>操作</th></tr></thead><tbody>${rows}</tbody></table></div>`
         :`<div class="empty">本周还没有小组积分数据。</div>`}
     </div>`;
 }
@@ -3616,9 +3618,11 @@ async function renderWeekSummaries(){
         <div class="grid-2">
           <div>
             <div class="sub-title">小组排名</div>
-            <table class="data"><thead><tr><th>#</th><th>小组</th><th>周积分</th></tr></thead><tbody>
-            ${groups.map(g=>`<tr><td>${esc(String(g.rank))}</td><td>${esc(g.group_name)}</td><td>${esc(String(g.total))}</td></tr>`).join('')||'<tr><td colspan="3" class="empty">无小组数据</td></tr>'}
+            <table class="data data-compact"><thead><tr><th>#</th><th>小组</th><th>人数</th><th>折算分</th><th>原始分</th></tr></thead><tbody>
+            ${groups.map(g=>{const nt=(g.norm_total==null?g.total:g.norm_total);const adjusted=(g.members!=null&&g.members!==NORM_GROUP_SIZE);
+              return `<tr><td>${esc(String(g.rank))}</td><td>${esc(g.group_name)}</td><td>${esc(String(g.members==null?'':g.members))}</td><td><b>${esc(String(nt))}</b></td><td class="dim">${esc(String(g.total))}${adjusted?' ·折算':''}</td></tr>`;}).join('')||'<tr><td colspan="5" class="empty">无小组数据</td></tr>'}
             </tbody></table>
+            <div class="dim small" style="margin-top:4px">人数不足 ${NORM_GROUP_SIZE} 人的小组按「人均 × ${NORM_GROUP_SIZE}」折算后与 ${NORM_GROUP_SIZE} 人组同标准排名</div>
           </div>
           <div>
             <div class="sub-title">个人排名（前 10）</div>

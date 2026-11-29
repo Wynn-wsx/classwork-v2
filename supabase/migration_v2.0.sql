@@ -2,7 +2,7 @@
 --  班级积分管理系统 V2.0.0 · 数据库增量迁移脚本（V1.6 -> V2.0）
 --  目标项目：Supabase（Postgres 15+）
 --  生成方式：由 _build/build_sql.py 从 _build/sql/ 模块拼接，请勿手改本文件
---  生成时间：2026-11-28 22:58:41
+--  生成时间：2026-11-29 13:28:46
 --
 --  【执行顺序 / 重要提醒】
 --  1) 先备份：Supabase 控制台 → Database → Backups；或在系统内「数据导出」保存一份 JSON。
@@ -54,7 +54,7 @@
 -- is_supervisor_now -> current_week_key）。关闭“创建函数时校验函数体”，
 -- 函数首次被调用时仍会完整校验，不影响运行期正确性。
 set check_function_bodies = off;
---  生成时间：2026-11-28 22:58:41
+--  生成时间：2026-11-29 13:28:46
 
 --  【脚本目录】（在 SQL Editor 里搜索下面的标题文字可快速定位）
 --   1. 扩展（pgcrypto）
@@ -3059,6 +3059,7 @@ declare
   v_members  jsonb;
   v_draw_id  uuid;
   v_in_progress boolean := false;
+  v_norm_size int := 7;  -- 小组积分按 7 人标准折算（人均 × 7），6 人组与 7 人组可比
 begin
   select * into v_b from public.boundaries where id = p_boundary_id;
   if v_b.id is null then
@@ -3109,13 +3110,16 @@ begin
     ) p;
 
   -- 小组周积分
+  -- V2.1.9：小组原始积分合计 + 按「N 人标准」折算后排名（6 人组 → 人均×7），保证人数不同的组可比
   select coalesce(jsonb_agg(jsonb_build_object(
-           'group_name', g.group_name, 'total', g.total, 'rank', g.rnk, 'pos', g.pos) order by g.pos), '[]'::jsonb)
+           'group_name', g.group_name, 'total', g.total, 'members', g.members,
+           'norm_total', g.norm_total, 'rank', g.rnk, 'pos', g.pos) order by g.pos), '[]'::jsonb)
     into v_groups
     from (
-      select q.group_name, sum(q.total) as total,
-             rank() over (order by sum(q.total) desc) as rnk,
-             row_number() over (order by sum(q.total) desc, q.group_name) as pos
+      select q.group_name, sum(q.total) as total, count(*) as members,
+             round(sum(q.total)::numeric * v_norm_size / count(*), 2) as norm_total,
+             rank() over (order by round(sum(q.total)::numeric * v_norm_size / count(*), 2) desc) as rnk,
+             row_number() over (order by round(sum(q.total)::numeric * v_norm_size / count(*), 2) desc, q.group_name) as pos
         from (
           select s.group_name, coalesce(r.total, 0) as total
             from public.students s
@@ -3250,6 +3254,7 @@ declare
   v_auto       int;
   v_rec_cnt    int := 0;
   v_in_progress boolean := false;
+  v_norm_size int := 7;  -- 小组积分按 7 人标准折算（人均 × 7），6 人组与 7 人组可比
 begin
   select * into v_b from public.boundaries where id = p_boundary_id;
   if v_b.id is null then
@@ -3369,13 +3374,16 @@ begin
   -- 小组月积分（参考）
   select coalesce(jsonb_agg(jsonb_build_object(
            'group_name', g.group_name, 'add', g.add_total, 'ded', g.ded_total,
-           'net', g.add_total - g.ded_total, 'rank', g.rnk) order by g.rnk), '[]'::jsonb)
+           'net', g.add_total - g.ded_total, 'members', g.members,
+           'norm_net', g.norm_net, 'rank', g.rnk) order by g.rnk), '[]'::jsonb)
     into v_groups
     from (
       select q.group_name,
              sum(q.add_total) as add_total,
              sum(q.ded_total) as ded_total,
-             rank() over (order by sum(q.add_total) desc) as rnk
+             count(*) as members,
+             round((sum(q.add_total) - sum(q.ded_total))::numeric * v_norm_size / count(*), 2) as norm_net,
+             rank() over (order by round((sum(q.add_total) - sum(q.ded_total))::numeric * v_norm_size / count(*), 2) desc) as rnk
         from (
           select s.group_name,
                  coalesce(x.add_total, 0) as add_total,
