@@ -423,7 +423,7 @@ table.data.my-list{min-width:0}
 const SUPABASE_URL = 'https://rdwbtyecityxopofjokj.supabase.co';
 const SUPABASE_ANON_KEY = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InJkd2J0eWVjaXR5eG9wb2Zqb2tqIiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTI4NDg0MzgsImV4cCI6MjEwODQyNDQzOH0.s8zcarl9bhJn1_yOtchGr1gWYCBhtM8-puiGmChFk0s';
 const EMAIL_DOMAIN = '@banji.local';
-const APP_VERSION = '2.1.9';
+const APP_VERSION = '2.1.10';
 const NORM_GROUP_SIZE = 7;  // 小组积分按 7 人标准折算（人均 × 7）
 
 /* 正式版 V2.0.0：默认连接上述 Supabase 项目；本地调试时可在页面加载前注入
@@ -3032,6 +3032,14 @@ async function renderLotDrawArea(){
   else await renderLotIndividualArea(modeBar);
 }
 
+// 小组看板的折算分：优先用快照里的 norm_total；旧快照没有时按「人均 × NORM_GROUP_SIZE」现算
+function boardNorm(g){
+  const nt=g&&g.norm_total;
+  if(nt!=null) return nt;
+  const m=Number((g&&g.members)||0), t=Number((g&&g.total)||0);
+  if(!m) return t;
+  return Math.round(t*NORM_GROUP_SIZE/m*100)/100;
+}
 async function renderLotGroupArea(modeBar){
   const box=document.getElementById('lotBody');
   const r=await rpc('admin_group_week_board',{ p_week_key: lotWeekOf()||null });
@@ -3054,7 +3062,7 @@ async function renderLotGroupArea(modeBar){
     return `<tr>
       <td>${canDraw&&!drawn?`<input type="checkbox" class="lot-group-chk" value="${esc(g.group_name)}">`:''}</td>
       <td><b>${esc(g.group_name)}</b>${sug?' <span class="badge-status badge-ok">建议</span>':''}</td>
-      <td><b>${esc(String((g.norm_total==null?g.total:g.norm_total)==null?'':(g.norm_total==null?g.total:g.norm_total)))}</b>${(g.members!=null&&g.members!==NORM_GROUP_SIZE)?' <span class="dim small">·折算</span>':''}</td>
+      <td><b>${esc(String(boardNorm(g)))}</b>${(Number(g.members||0)>0&&Number(g.members)!==NORM_GROUP_SIZE)?' <span class="dim small">·折算</span>':''}</td>
       <td class="dim">${esc(String(g.total==null?'':g.total))}</td>
       <td>${esc(String(g.pos==null?'':g.pos))}</td>
       <td>${drawn?`<span class="badge-status badge-warn">已抽</span> ${esc(title)}`:'<span class="dim small">未抽</span>'}</td>
